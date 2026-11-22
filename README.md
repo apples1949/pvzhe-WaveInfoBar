@@ -35,7 +35,8 @@
 | `showWaveText` | 显示波次消息总开关 |
 | `waveTextFormat` | `full`（总 N 波 · 当前第 M 波）/ `compact`（M/N） |
 | `barScale` | 进度栏长度 100~300%（默认 180） |
-| `showTicks` | 显示 `|` 小波次刻度 |
+| `showTicks` | 显示刻度（绿旗/绿线，只画在普通波上：大波与最后一波不画） |
+| `tickStyle` | `flag`（绿旗）/ `bar`（绿色竖线）/ `none`（关闭刻度） |
 | `positionMode` | `default` / `left` / `center` / `custom` |
 | `customX` / `customY` | 自定义百分比坐标（`positionMode=custom` 时生效） |
 | `enableLog` | 诊断日志（默认关） |
@@ -54,6 +55,11 @@ python build_and_install.py --install  # 编译 + 打包 dist/WaveInfoBar.pmod +
 ## 已知副作用 / 未验证项
 
 - 拉长后**大波旗子**间距按新宽度重算（游戏原公式写死 `150/num`）；旗子自身的图形尺寸未改。
-- `|` 刻度用 14px 字号的字符绘制；极端窄屏 + 80 波时可能略微重叠。
+- 刻度只画在**普通波**上：**大波（旗帜波/巨浪）**与**最后一波**不画（v1.9.5）。
+  大波判据 = 游戏本体原式 `波号（1 起） % flagWaveInterval == 0`，
+  `flagWaveInterval` 取 `TowerDefenseBattleFeatureWave.config.flagWaveInterval`（关卡 json 的
+  `FlagWaveInterval`），取不到时退化为进度条 `waveInterval`，再取不到则只跳过最后一波。
+  刻度少了大波那几格后，间距按真实波号重新铺开（不留空档、不错位）。
+- `|` 刻度（`tickStyle=bar`）的行高按栏高 20px 画；极端窄屏 + 80 波时可能略微重叠。
 - 手机端触屏未单独适配（本 Mod 不接管输入，只改布局）。
 - 实机验收项：见仓库根 `0.30.0实机验收清单.md` 的同类流程（进关卡 → 看波次文字 → 调长度 → 换预设 → 关游戏重进看是否保留）。

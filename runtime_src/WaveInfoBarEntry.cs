@@ -26,6 +26,11 @@ using PVZHE.ModEditor.ModSystem;
 ///   · `%ProgressTextLabel`（0..158）、`FlagMeterLevelProgress`（装饰条 37..123）
 ///   · 总波数 = `waveNum`（public 属性，内部 `Mathf.Max(1, value)`）；
 ///     当前波 = `previewWave`（public 属性，由 `SetWaveCurrent(waveId+1)` 写入）。
+///   · 大波间隔 = `waveInterval`（public 属性，由 `ProgressInit(waveNum, flagWaveInterval)` 灌入，
+///     源头是关卡 json 的 `FlagWaveInterval`）。
+///     ★ v1.9.5：本 Mod 的绿色小旗刻度**只画普通波** —— 最后一波不画、大波不画
+///     （判据与宿主一致：`波号 % flagWaveInterval == 0` ⇒ 大波，
+///      见 `Registry/Battle/Feature/Wave/TowerDefenseBattleFeatureWave.cs:846`）。
 ///   · ⚠️ 这些宽度/公式**全是写死的常量** ⇒ 拉长时必须同步改它们，否则僵尸头会跑到栏外、
 ///     旗子会挤在左边 150px。本文件就是把这 5 处按 `W/158` 等比缩放。
 /// · `TowerDefenseProgressManager` 是**每场战斗新建**（feature `Init` 里 Instantiate，
@@ -90,6 +95,8 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 	private const float TickFlagBottomUp = 14f;
 	/// <summary>每帧朝目标靠拢的比例（约 0.3 秒升到位）。</summary>
 	private const float TickRiseLerp = 0.22f;
+	/// <summary>刻度数量硬上限（防止异常 waveNum 把节点刷爆）。</summary>
+	private const int MaxTickCount = 79;
 
 	// 配置键（与 mod.json 的 settings 一一对应；键写错 = 宿主拒绝保存）
 	private const string KShowWaveText = "showWaveText";
@@ -165,6 +172,17 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 	private readonly List<Control> _ticks = new List<Control>();
 	/// <summary>每面旗的升起进度（0 = 未升起 / 1 = 已完全升起）。</summary>
 	private readonly List<float> _tickRise = new List<float>();
+	/// <summary>
+	/// ★ v1.9.5：刻度对应的**波号**（1 起；`_tickWaves[i]` = 第 i 面旗代表的波）。
+	/// 只含**普通波**：**最后一波**与**大波（旗帜波/巨浪）**都不进这张表 ⇒ 刻度自然只剩普通波。
+	/// 之所以要单独存（而不是用 `i + 1` 现算）：大波被跳过以后，刻度序号与波号不再差 1，
+	/// 位置（`waveNo/total`）与"是否升起"（`previewWave > waveNo`）都必须按**波号**算，否则全部错位。
+	/// </summary>
+	private readonly List<int> _tickWaves = new List<int>();
+	/// <summary>生成 `_tickWaves` 时用的总波数（变了就整体重建映射）。</summary>
+	private int _tickMappedTotal = -1;
+	/// <summary>生成 `_tickWaves` 时用的大波间隔（变了就整体重建映射）。</summary>
+	private int _tickMappedInterval = -1;
 	/// <summary>刻度贴图（从内嵌 base64 解码，只做一次）。</summary>
 	private Texture2D _tickTex;
 	private bool _tickTexTried;
@@ -597,6 +615,10 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 		// ★ v1.9.4：新战斗/新实例时让"已应用样式"失效 ⇒ 下一帧必然按当前样式重建，
 		//   不会因为缓存值与新值相同而把上一次的旧节点当成"已经是对的"（换关后残留绿旗的隐患）。
 		_appliedTickStyle = "";
+		// ★ v1.9.5：映射缓存一起失效 ⇒ 新战斗按"当时的总波数 + 大波间隔"重新生成刻度波号表。
+		_tickMappedTotal = -1;
+		_tickMappedInterval = -1;
+		_tickWaves.Clear();
 		_appliedBarWidth = -1;
 		_posApplied = false;
 		_appliedPosKey = "";
@@ -755,6 +777,10 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 			_meter.AddChild(c, false, Node.InternalMode.Disabled);
 			_tickRoot = c;
 			_ticks.Clear();
+			_tickRise.Clear();
+			// ★ v1.9.5：新刻度容器 ⇒ 映射必须重建（否则 `_ticks` 空了但"已映射"标记还在，刻度建不出来）。
+			_tickMappedTotal = -1;
+			_tickMappedInterval = -1;
 		}
 		catch (Exception ex)
 		{
@@ -810,7 +836,7 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 	///   ③ `%HeadTexture` 位置公式 `140 - 150*ratio` → 整体乘 `W/158`
 	///   ④ `%ProgressTextLabel` 0..W（居中数字跟着变宽）
 	///   ⑤ `FlagMeterLevelProgress` 装饰条 37..123 → 等比
-	/// 另外按波数在栏上均分画 `|` 刻度。
+	/// 另外按波数在栏上画刻度（v1.9.5：只画**普通波**，大波与最后一波不画）。
 	/// </summary>
 	private void ApplyBarGeometry()
 	{
@@ -939,14 +965,13 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 		}
 	}
 
-	/// <summary>按总波数在栏上均分画 `|`（每一小波一个刻度；波数变化时增删）。</summary>
 	/// <summary>
-	/// 按总波数在栏上画**绿色小旗**：**打完一波才升起**。
-	///   · 未完成：16px、灰绿、半透明（只露一小截，表示还没打过）；
-	///   · 已完成：40px、亮绿、不透明（旗杆压栏底，旗面高出栏顶 17px），约 0.3s 升起动画。
-	/// 判定：进度栏 `previewWave`（当前第 N 波）> 该刻度波号 ⇒ 升起。
-	/// 进度条 fill_mode=1（从右往左填）⇒ 第 i 个刻度（0 起）对应「第 i+1 波打完」的边界。
-	/// 取不到贴图时退化成居中绿线（不做升起动画）。
+	/// 在栏上按**普通波**画**绿色小旗**：**打完一波才升起**。
+	///   · 未完成：缩在栏内（14px），已完成：25px 抬到栏顶之上，约 0.3s 升起动画；
+	///   · **只画普通波**（v1.9.5）：**最后一波不画**、**大波/旗帜波/巨浪不画**（大波由宿主大红旗表示）；
+	///   · 判定升起：进度栏 `previewWave`（当前第 N 波）> 该刻度波号 ⇒ 升起；
+	///   · 进度条 fill_mode=1（从右往左填）⇒ 刻度画在「第 k 波打完」的边界 `x = 右端 - (w-16)*k/total`；
+	///   · 取不到贴图时退化成居中绿线（不做升起动画）。
 	/// </summary>
 	private void ApplyTicks(int w)
 	{
@@ -961,26 +986,37 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 			// ★ v1.9.4 三态：`none` = 既不要绿线也不要绿旗（波次文字与进度条本身不受影响）
 			//   ⇒ 只要 style=none 就把目标数量压成 0，下面"删到 want"的循环会把已有刻度全部清掉。
 			bool styleNone = string.Equals(_tickStyle, TickStyleNone, StringComparison.Ordinal);
-			int want = (_showTicks && !hideItems && !styleNone && !IsNonWaveCounterMode()) ? Mathf.Clamp(total - 1, 0, 79) : 0;
 
-			if (!string.Equals(_appliedTickStyle, _tickStyle, StringComparison.Ordinal))
+			// ★ v1.9.5：**大波（旗帜波/巨浪）不画刻度** —— 大波由宿主自己的大红旗表示
+			//   （`GeneralProgressMeter.FlagRefresh()` 每 `waveInterval` 波插一面红旗）。
+			//   判据取宿主原式（`TowerDefenseBattleFeatureWave.cs:846`）：
+			//       isHugeWave = (波号 1 起) % config.flagWaveInterval == 0
+			//   ⇒ 这里把同一个 `flagWaveInterval` 读出来，按同一式子判定，绝不另造判据。
+			int interval = ResolveFlagWaveInterval();
+
+			// 波号映射：`1..total-1` 里剔除大波 ⇒ 只有普通波留刻度。
+			// 总波数 / 大波间隔 / 样式 任一变化都必须**整体重建**（数量相同但波号可能整体平移，
+			// 只增删尾部会错位；旧实现只在样式变化时重建，这里把两个维度都纳入）。
+			bool styleChanged = !string.Equals(_appliedTickStyle, _tickStyle, StringComparison.Ordinal);
+			if (styleChanged || total != _tickMappedTotal || interval != _tickMappedInterval)
 			{
 				_appliedTickStyle = _tickStyle;
-				foreach (Control c in _ticks)
+				_tickMappedTotal = total;
+				_tickMappedInterval = interval;
+				RebuildTickWaves(total, interval);
+				ClearTickNodes();
+				try
 				{
-					try
-					{
-						if (c != null && GodotObject.IsInstanceValid(c))
-						{
-							c.GetParent()?.RemoveChild(c);
-							c.QueueFree();
-						}
-					}
-					catch { }
+					BattlePanelKit.Info("波次刻度重建：总波数=" + total + "，大波间隔=" + interval
+						+ (interval > 1 ? "（每 " + interval + " 波一次大波）" : "（未取到，只跳过最后一波）")
+						+ " ⇒ 普通波刻度 " + _tickWaves.Count + " 个；大波与最后一波不画。");
 				}
-				_ticks.Clear();
-				_tickRise.Clear();
+				catch { }
 			}
+
+			int want = (_showTicks && !hideItems && !styleNone && !IsNonWaveCounterMode())
+				? Mathf.Clamp(_tickWaves.Count, 0, MaxTickCount)
+				: 0;
 
 			while (_ticks.Count > want)
 			{
@@ -1043,7 +1079,9 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 			{
 				Control t = _ticks[i];
 				if (t == null || !GodotObject.IsInstanceValid(t)) { continue; }
-				float x = (w - 8f) - usable * (i + 1) / (float)total;
+				// ★ v1.9.5：位置按**波号**算（不是按序号 `i+1`）——大波/最后一波被跳过后两者不再差 1。
+				int waveNo = (i < _tickWaves.Count) ? _tickWaves[i] : (i + 1);
+				float x = (w - 8f) - usable * waveNo / (float)total;
 
 				if (!isFlag)
 				{
@@ -1052,7 +1090,7 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 					continue;
 				}
 
-				bool reached = current > (i + 1);
+				bool reached = current > waveNo;
 				float cur = (i < _tickRise.Count) ? _tickRise[i] : 0f;
 				float tgt = reached ? 1f : 0f;
 				cur += (tgt - cur) * TickRiseLerp;
@@ -1070,6 +1108,76 @@ public sealed partial class WaveInfoBarEntry : IXWModRuntimeEntry
 			}
 		}
 		catch { }
+	}
+
+	/// <summary>
+	/// ★ v1.9.5：读**大波间隔**（`flagWaveInterval`）——即"每几波来一次大波/旗帜波"。
+	/// 两级来源，都指向宿主同一个字段，**不自己猜、不按关卡名硬编码**：
+	///   ① 权威：`TowerDefenseBattleFeatureWave.Instance.config.flagWaveInterval`
+	///      （`TowerDefenseLevelWaveManagerConfig.cs:20` 字段，json 键 `FlagWaveInterval`，
+	///      宿主在 `TowerDefenseBattleFeatureWave.cs:846` 判大波用的就是它）；
+	///   ② 兜底：`GeneralProgressMeter.waveInterval`
+	///      （`GeneralProgressMeter.cs:83` 公开属性，由 `ProgressInit(wave.Count, flagWaveInterval)`
+	///      灌进来的同一个值；`Prefab/GUI/ProgressMeter/GeneralProgressMeter.cs:117-122`）。
+	/// 返回 0 / 1 表示"拿不到有效间隔" ⇒ 调用方只排除最后一波，保持旧行为，绝不误删刻度。
+	/// </summary>
+	private int ResolveFlagWaveInterval()
+	{
+		try
+		{
+			TowerDefenseBattleFeatureWave feature = TowerDefenseBattleFeatureWave.Instance;
+			if (feature != null && GodotObject.IsInstanceValid(feature) && feature.config != null)
+			{
+				return Mathf.Max(0, feature.config.flagWaveInterval);
+			}
+		}
+		catch { }
+		try
+		{
+			if (_meter != null && GodotObject.IsInstanceValid(_meter))
+			{
+				return Mathf.Max(0, _meter.waveInterval);
+			}
+		}
+		catch { }
+		return 0;
+	}
+
+	/// <summary>
+	/// 重建"刻度 → 波号"映射：`1..total-1`（**最后一波不画**）里剔除**大波**（`波号 % interval == 0`）。
+	/// 例：21 波、`FlagWaveInterval=7` ⇒ 旧 20 个（1..20）→ 新 18 个
+	///     （第 7、14 波是大波被剔除，第 21 波既是最后一波又是大波，本来就不在 1..20 里）。
+	/// </summary>
+	private void RebuildTickWaves(int total, int interval)
+	{
+		_tickWaves.Clear();
+		for (int waveNo = 1; waveNo < total; waveNo++)
+		{
+			// 大波（旗帜波/巨浪）：宿主用大红旗表示 ⇒ 本 Mod 不再画绿色小旗。
+			// interval <= 1 视为"没有有效间隔"（战斗未初始化 / 非波次模式），此时不做大波过滤。
+			if (interval > 1 && waveNo % interval == 0) { continue; }
+			if (_tickWaves.Count >= MaxTickCount) { break; }
+			_tickWaves.Add(waveNo);
+		}
+	}
+
+	/// <summary>把已建出来的刻度节点全部删掉并清空缓存（样式/总波数/大波间隔变化时用）。</summary>
+	private void ClearTickNodes()
+	{
+		foreach (Control c in _ticks)
+		{
+			try
+			{
+				if (c != null && GodotObject.IsInstanceValid(c))
+				{
+					c.GetParent()?.RemoveChild(c);
+					c.QueueFree();
+				}
+			}
+			catch { }
+		}
+		_ticks.Clear();
+		_tickRise.Clear();
 	}
 
 	// ================================================================ 位置
