@@ -1,5 +1,8 @@
 # 波次进度栏（WaveInfoBar）v1.0.0
 
+> **v1.9.6（2026-12-20，适配游戏 0.35.0）**：以 .NET 10 重新编译并对 0.35.0 宿主（Godot 4.8）实际加载验证，适配新版运行时与元数据（宿主多个公开字段改为属性，旧二进制可能出现 MissingField/MissingMethod）。 0.35 重编译：适配 TowerDefenseBattleFeatureWave.Instance 由字段改为属性（旧二进制会 MissingField），波次栏恢复更新。
+
+
 ## 需求 → 实现对照
 
 | 用户需求 | 实现 |
